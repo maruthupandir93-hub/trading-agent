@@ -108,6 +108,9 @@ from backend.algorithms.market_context import assess as assess_alignment
 from backend.algorithms.market_context import build as build_market_context
 from backend.algorithms.market_context import (
     chase_gate_enabled,
+    daily_gate_enabled,
+    daily_long_refusal,
+    daily_trend as measure_daily_trend,
     ema_alignment,
     ema_gate_enabled,
     chases_relative_strength,
@@ -270,6 +273,9 @@ def build_entry_context(
     # Recorded on every entry for the same reason: the learning loop must be
     # able to judge the EMA gate from real closed trades later.
     ema_trend: Any = None,
+    # The DAILY trend (down / up / mixed / unknown), 2026-12-10. Recorded on every
+    # entry, gate on or off, so the rule can be judged from real closes later.
+    daily_trend: Any = None,
 ) -> str:
     """A compact snapshot of what the agent saw, for the trade row.
 
@@ -340,6 +346,11 @@ def build_entry_context(
 
     if ema_trend is not None and getattr(ema_trend, "verdict", None):
         bits.append(f"ema_trend={ema_trend.verdict},")
+
+    # After ema_trend and before strategy, for the reason every field since
+    # `context:` was appended: the frontend regexes match the fields before it.
+    if daily_trend is not None and getattr(daily_trend, "state", None):
+        bits.append(f"daily_trend={daily_trend.state},")
 
     if strategy:
         bits.append(f"strategy={strategy}")
@@ -837,6 +848,43 @@ def gate(state: TradingState) -> Optional[Dict[str, Any]]:
                 },
             )
         }
+
+    # ---- DAILY TREND: NO LONG WHILE THE DAILY CHART IS FALLING (2026-12-10) --
+    #
+    # The two gates above read 1h and 4h, and a bounce of two or three days flips
+    # both — which is how all 8 longs of the 10 Nov - 10 Dec month got through
+    # (8 losses, -7.50R) while every coin fell about a third. See
+    # `market_context.daily_trend` for the six-month measurement. LONG only: the
+    # mirror for shorts removed the better shorts and is deliberately not built.
+    #
+    # Same placement and reasoning as the gates above: after EXIT (invariant 4),
+    # a property of where the market is, and an unknown trend passes. The state
+    # is computed unconditionally so it is recorded with the gate off.
+    daily = None
+    if snapshot is not None and thesis is not None:
+        try:
+            _px = snapshot.price
+            if not _px:
+                _bars = snapshot.candles.get("15m") or []
+                _px = float(_bars[-1]["close"]) if _bars else None
+            daily = measure_daily_trend(snapshot.candles.get("1d"), _px)
+        except Exception as exc:  # noqa: BLE001 - a measurement, never a crash
+            logger.debug("Daily trend could not be measured: %s", exc)
+    if daily is not None and daily_gate_enabled():
+        daily_refusal = daily_long_refusal(decision.direction, daily)
+        if daily_refusal is not None:
+            return {
+                "risk_assessment": RiskAssessment(
+                    approved=False,
+                    rejection_reasons=[daily_refusal],
+                    checks={
+                        "DailyTrendForLongs": {
+                            "status": "reject",
+                            "detail": daily.detail,
+                        }
+                    },
+                )
+            }
 
     # ---- CHASING RELATIVE STRENGTH (measured 2026-11-03) -----------------
     #
@@ -1615,6 +1663,7 @@ def gate(state: TradingState) -> Optional[Dict[str, Any]]:
             market_context=market_context,
             entry_extension=extension,
             ema_trend=ema_trend,
+            daily_trend=daily,
         ),
         symbol=symbol,
         side=side,

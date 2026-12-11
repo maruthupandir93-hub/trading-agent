@@ -490,3 +490,102 @@ def ema_gate_enabled() -> bool:
 
     raw = (os.getenv(EMA_GATE_VAR) or "").strip().lower()
     return raw not in ("0", "false", "no", "off")
+
+
+# ---------------------------------------------------------------------------
+# THE DAILY TREND, AND THE ONE DIRECTION IT REFUSES (2026-12-10 review)
+# ---------------------------------------------------------------------------
+#
+# WHY. In the month 10 Nov - 10 Dec every coin fell 27-36%. The agent took 8
+# longs and lost all 8 (-7.50R, -$6.49 — more than the whole fall from the
+# $10.38 peak to $4.58). Every one of them was taken during a 2-3 day bounce, and
+# on every one the 1h/4h gate read "Bullish" and the EMA gate read "mixed" or
+# "aligned": a bounce of a few days is enough to flip both. The DAILY chart did
+# not flip — on all 26 entries of the month price was below EMA20(daily), which
+# was below EMA50(daily) — and nothing in the system looked at it.
+#
+# MEASURED, not inferred from those 8 (six months, 10 coins, every strategy's
+# real signal function, every live entry gate, non-overlapping, net of fees):
+#
+#     period              longs refused by this rule     everything else
+#     26 Jun - 10 Aug       56   -0.730R per trade         833  -0.236R
+#     10 Aug - 25 Sep       24   -0.136R                 4,311  +0.059R
+#     25 Sep - 10 Nov      324   -0.337R                 4,352  -0.098R
+#     10 Nov - 10 Dec    1,037   -0.361R                 2,985  +0.070R
+#
+# The refused group was the worst in all four periods.
+#
+# THE MIRROR FOR SHORTS IS DELIBERATELY NOT BUILT. Refusing shorts in a daily
+# UPtrend removed the BETTER shorts in two of three periods (-0.068R refused vs
+# -0.171R kept; -0.009R vs -0.217R). A symmetric rule would look tidier and is not
+# what the data supports.
+#
+# Pure and replay-safe: reads the daily candles `validate_market_data` fetched
+# (completed days only — the forming day is excluded there) and the snapshot's
+# live price, so the state is "today's price against the EMAs of the days that
+# have closed", which is exactly what was measured. UNKNOWN (fewer than
+# EMA_SLOW + 1 completed days, or no price) never blocks, like every other trend
+# gate here.
+
+DAILY_GATE_VAR = "REQUIRE_DAILY_TREND_FOR_LONGS"
+DAILY_DOWN, DAILY_UP, DAILY_MIXED, DAILY_UNKNOWN = "down", "up", "mixed", "unknown"
+
+
+@dataclass(frozen=True)
+class DailyTrend:
+    state: str
+    detail: str
+
+
+def daily_trend(daily_bars: Optional[Sequence[Dict[str, Any]]],
+                price: Optional[float]) -> DailyTrend:
+    """Today's price against EMA20 and EMA50 of the COMPLETED daily closes."""
+    try:
+        closes = [float(b["close"]) for b in (daily_bars or [])]
+    except (KeyError, TypeError, ValueError):
+        return DailyTrend(DAILY_UNKNOWN, "daily candles unreadable")
+    try:
+        p = float(price) if price is not None else None
+    except (TypeError, ValueError):
+        p = None
+    if p is None or p <= 0:
+        return DailyTrend(DAILY_UNKNOWN, "no live price to compare with the daily averages")
+    if len(closes) < EMA_SLOW + 1:
+        return DailyTrend(
+            DAILY_UNKNOWN,
+            f"only {len(closes)} completed daily candles; EMA{EMA_SLOW} needs "
+            f"{EMA_SLOW + 1}, so the daily trend is unknown rather than flat",
+        )
+    fast, slow = _ema_last(closes, EMA_FAST), _ema_last(closes, EMA_SLOW)
+    if fast is None or slow is None:
+        return DailyTrend(DAILY_UNKNOWN, "daily averages not computable")
+    shown = f"price {p:.6g} vs EMA{EMA_FAST} {fast:.6g} vs EMA{EMA_SLOW} {slow:.6g} (daily)"
+    if p < fast < slow:
+        return DailyTrend(DAILY_DOWN, f"daily trend DOWN: {shown}")
+    if p > fast > slow:
+        return DailyTrend(DAILY_UP, f"daily trend UP: {shown}")
+    return DailyTrend(DAILY_MIXED, f"daily trend mixed: {shown}")
+
+
+def daily_long_refusal(direction: str, trend: DailyTrend) -> Optional[str]:
+    """The refusal sentence for a LONG in a daily downtrend, else None.
+
+    Only LONG is ever refused (see the note above on the short side), and only
+    on a MEASURED down state.
+    """
+    if (direction or "").strip().upper() != "LONG" or trend.state != DAILY_DOWN:
+        return None
+    return (
+        f"LONG refused while the daily trend is down ({trend.detail}). A bounce of a "
+        f"few days turns the 1h/4h charts up without turning the daily one; over six "
+        f"months of replayed trades, longs taken in a daily downtrend were the worst "
+        f"group in every period measured (-0.14R to -0.73R per trade)."
+    )
+
+
+def daily_gate_enabled() -> bool:
+    """Default ON; only an explicit off value disables it. Read at call time."""
+    import os
+
+    raw = (os.getenv(DAILY_GATE_VAR) or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")

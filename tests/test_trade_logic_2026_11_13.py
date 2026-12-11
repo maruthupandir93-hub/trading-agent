@@ -128,14 +128,19 @@ def test_zero_switches_the_breakeven_move_off_and_default_keeps_it(monkeypatch):
 # The strategy deny-list
 # ---------------------------------------------------------------------------
 
-def test_the_deny_list_is_empty_by_default_and_read_at_call_time(monkeypatch):
-    from backend.graphs.nodes.opportunity import (DISABLED_STRATEGIES_VAR,
+def test_the_deny_list_default_and_is_read_at_call_time(monkeypatch):
+    """Unset -> the measured default (Scalping, 2026-12-10). Set -> exactly the
+    operator's list, and an EMPTY value re-enables everything."""
+    from backend.graphs.nodes.opportunity import (DEFAULT_DISABLED_STRATEGIES,
+                                                  DISABLED_STRATEGIES_VAR,
                                                   disabled_entry_strategies)
 
     monkeypatch.delenv(DISABLED_STRATEGIES_VAR, raising=False)
-    assert disabled_entry_strategies() == frozenset()
+    assert disabled_entry_strategies() == DEFAULT_DISABLED_STRATEGIES == {"scalping"}
     monkeypatch.setenv(DISABLED_STRATEGIES_VAR, " Grid , range,")
     assert disabled_entry_strategies() == {"grid", "range"}
+    monkeypatch.setenv(DISABLED_STRATEGIES_VAR, "")
+    assert disabled_entry_strategies() == frozenset()
 
 
 @pytest.mark.asyncio

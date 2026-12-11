@@ -28,6 +28,7 @@ from backend.graphs.market_state import (
 from backend.graphs.nodes.market import (
     MIN_CANDLES_FOR_STRUCTURE,
     PRIMARY_TIMEFRAME,
+    DAILY_TIMEFRAME,
     TIMEFRAMES,
     _liquidity_proxy,
     _rsi,
@@ -219,8 +220,10 @@ async def test_market_data_is_fetched_once_for_every_timeframe(monkeypatch):
     from backend.graphs.nodes.market import validate_market_data
 
     out = await validate_market_data(new_state("r", "BTC/USDT", _trigger(), 0.0))
-    assert calls == list(TIMEFRAMES)
-    assert set(out["market_data"].candles) == set(TIMEFRAMES)
+    # Plus the DAILY chart for the traded symbol (2026-12-10), which is fetched
+    # beside TIMEFRAMES rather than inside it so the 1h/4h consensus is unchanged.
+    assert calls == list(TIMEFRAMES) + [DAILY_TIMEFRAME]
+    assert set(out["market_data"].candles) == set(TIMEFRAMES) | {DAILY_TIMEFRAME}
 
 
 @pytest.mark.asyncio

@@ -50,9 +50,26 @@ logger = logging.getLogger(__name__)
 # How many NON-EXECUTING decisions are kept. Both the floor and the cap — see
 # the query for why an age window was the wrong bound here.
 #
-# 2,000 is roughly a day of this agent's declines: enough to answer "what has it
-# been rejecting and why", small enough that the page renders instantly.
-MIN_KEEP = 2_000
+# RAISED 2,000 -> 15,000 ON 2026-12-10, and readable from DECISIONS_MIN_KEEP.
+# 2,000 was sized when a day produced tens of thousands of event-path rows; since
+# graph refusals are throttled (once per symbol per 600 s or on a verdict change)
+# a day is about 1,400 rows, so 2,000 kept only ~40 HOURS. The one-month review
+# could not explain a 68-hour gap with no trade during the 3-5 Dec crash because
+# those refusals were already deleted. 15,000 is about ten days at that rate —
+# still small (the Decisions page itself is capped at DECISIONS_PAGE_LIMIT).
+MIN_KEEP = 15_000
+
+
+def min_keep() -> int:
+    """How many non-executing decisions to keep. Read at call time; floor 2,000."""
+    import os
+
+    raw = (os.getenv("DECISIONS_MIN_KEEP") or "").strip()
+    try:
+        value = int(raw) if raw else MIN_KEEP
+    except ValueError:
+        value = MIN_KEEP
+    return max(2_000, min(value, 500_000))
 
 # Runs once an hour. Pruning is a DELETE over an indexed range; doing it per
 # request would put a write on the path of a page load.
@@ -249,6 +266,7 @@ async def prune_once() -> Dict[str, Any]:
 
     report: Dict[str, Any] = {"ok": True, "checkpoints": checkpoints}
 
+    keep_n = min_keep()
     try:
         async with pool.acquire() as conn:
             # DECISIONS — BOUNDED BY COUNT, NOT BY AGE.
@@ -310,7 +328,7 @@ async def prune_once() -> Dict[str, Any]:
                 keep AS (
                     SELECT id FROM prunable
                      ORDER BY ts DESC
-                     LIMIT {MIN_KEEP}
+                     LIMIT {keep_n}
                 ),
                 doomed AS (
                     DELETE FROM decisions
@@ -334,7 +352,7 @@ async def prune_once() -> Dict[str, Any]:
         logger.warning(
             "Retention: deleted %s non-executing decision(s) beyond the most recent %s; "
             "%s remain. Decisions that executed a trade are never pruned.",
-            report["decisionsDeleted"], MIN_KEEP, report.get("decisionsRemaining"),
+            report["decisionsDeleted"], keep_n, report.get("decisionsRemaining"),
         )
 
     return report

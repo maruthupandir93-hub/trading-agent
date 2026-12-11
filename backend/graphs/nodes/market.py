@@ -76,6 +76,58 @@ logger = logging.getLogger(__name__)
 TIMEFRAMES = ("15m", "1h", "4h")
 PRIMARY_TIMEFRAME = "15m"
 
+# THE DAILY CHART, fetched for the traded symbol only (2026-12-10 review).
+#
+# NOT added to TIMEFRAMES on purpose: `_multi_timeframe_trend` votes over that
+# tuple, and adding a fourth timeframe would silently change the 1h/4h gate and
+# the structure trend every snapshot records. The daily candles are read by ONE
+# consumer, `market_context.daily_trend`, which the Risk Gateway uses to refuse a
+# LONG while the daily trend is down — measured as the worst group of entries in
+# all four periods of a six-month replay. 120 completed days covers the EMA50 it
+# needs with room to spare. Fetched here, at the single fetch point, so the gate
+# stays replay-safe (Section 39.4).
+DAILY_TIMEFRAME = "1d"
+
+# FOUND BY RUNNING IT, NOT BY READING IT (2026-12-11): with the paper mirror OFF
+# and USE_TESTNET=true, `fetch_klines` goes through ccxt's sandbox, which serves
+# only ~10 daily candles (and ~56 4h ones). The daily trend then reads "unknown"
+# on every run and the long refusal silently never fires — a gate that reports
+# itself switched on while measuring nothing. With the mirror on (the live
+# server) the demo host serves the full 120 and this is never used.
+#
+# So when the configured source is too short, the daily chart is read from
+# Binance's PUBLIC futures endpoint (no key). A daily trend is a property of the
+# market over months; the demo exchange's daily closes match mainnet's (checked:
+# ETH 1443.75 / 1443.75, XRP 0.7787 / 0.7782), so this is the same evidence, not
+# a different market. Best-effort: a failure leaves the short series in place and
+# the trend reads "unknown", exactly as before.
+DAILY_MIN_CANDLES = 60
+_MAINNET_DAILY_URL = "https://fapi.binance.com/fapi/v1/klines?symbol={sym}&interval=1d&limit=120"
+
+
+async def _public_daily_candles(symbol: str) -> List[Dict[str, Any]]:
+    from backend.services.upstream import fetch_json
+
+    sym = symbol.split(":")[0].replace("/", "").upper()
+    try:
+        res = await fetch_json(_MAINNET_DAILY_URL.format(sym=sym),
+                               label=f"daily candles {symbol}", retries=0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Public daily candles for %s unavailable: %s", symbol, exc)
+        return []
+    if not res.ok or not isinstance(res.data, list):
+        logger.warning("Public daily candles for %s unavailable: %s", symbol, res.error)
+        return []
+    out: List[Dict[str, Any]] = []
+    for r in res.data:
+        try:
+            out.append({"openTime": int(r[0]), "open": float(r[1]), "high": float(r[2]),
+                        "low": float(r[3]), "close": float(r[4]), "volume": float(r[5]),
+                        "closeTime": int(r[6])})
+        except (TypeError, ValueError, IndexError):
+            continue
+    return out
+
 # The market's beta. Every alt follows it, so its trend is context for a decision
 # on any OTHER symbol. Deliberately the same constant `triggers.BTC_SYMBOL` uses:
 # BTC is the benchmark whether or not it is itself tradeable, and
@@ -121,7 +173,7 @@ async def validate_market_data(state: TradingState) -> Optional[Dict[str, Any]]:
     # Fetch independent timeframes and specialist feeds concurrently. All bars
     # use the same run-start cutoff, so a candle closing mid-fetch cannot leak
     # into some of the indicators but not others.
-    keys = [(symbol, tf) for tf in TIMEFRAMES]
+    keys = [(symbol, tf) for tf in TIMEFRAMES] + [(symbol, DAILY_TIMEFRAME)]
     if symbol != BENCHMARK_SYMBOL:
         keys += [(BENCHMARK_SYMBOL, tf) for tf in TIMEFRAMES]
     fetched = await asyncio.gather(
@@ -143,6 +195,20 @@ async def validate_market_data(state: TradingState) -> Optional[Dict[str, Any]]:
             problems.append(f"{sym} {tf}: no completed candles available")
             continue
         (candles if sym == symbol else benchmark_candles)[tf] = clean
+    # The daily chart's fallback (see DAILY_MIN_CANDLES). Only when the
+    # configured source returned too little to measure an EMA50.
+    # Never on a run whose primary candles failed: that run must stay "no market
+    # data", not become a snapshot made of daily bars alone.
+    if candles.get(PRIMARY_TIMEFRAME) and len(candles.get(DAILY_TIMEFRAME) or []) < DAILY_MIN_CANDLES:
+        public = _closed_candles(
+            _validate_candles(await _public_daily_candles(symbol), DAILY_TIMEFRAME)[0],
+            state["started_at"],
+        )
+        if len(public) > len(candles.get(DAILY_TIMEFRAME) or []):
+            candles[DAILY_TIMEFRAME] = public
+        else:
+            problems.append(f"{symbol} 1d: only {len(candles.get(DAILY_TIMEFRAME) or [])} "
+                            f"daily candles; the daily trend will read unknown")
     # Read after I/O, including on the no-candles path so its diagnostic survives.
     price = get_price(symbol)
     if price <= 0:

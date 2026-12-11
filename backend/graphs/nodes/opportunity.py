@@ -216,13 +216,31 @@ def enumerate_candidates(state: TradingState) -> Optional[Dict[str, Any]]:
 
 DISABLED_STRATEGIES_VAR = "DISABLED_ENTRY_STRATEGIES"
 
+# SWITCHED OFF WHEN THE VARIABLE IS UNSET (2026-12-10 one-month review).
+#
+# Scalping is the one strategy that lost in BOTH windows of the six-month replay
+# with every live gate applied, net of fees: -0.089R per trade over 26 Jun - 10
+# Nov (1,440 trades, z -4.9) and -0.134R over 10 Nov - 10 Dec (522, z -4.2). Its
+# profile declares a 30-minute horizon that the holding floor stretches to 2
+# hours, while the target stays 2R — so 4 of its 7 live trades ended on the clock
+# and the 7 together lost -2.41R. Every other strategy flips sign between
+# windows; this one does not. (`docs/new.md` section 4.3.)
+#
+# An operator who wants it back sets the variable to an explicit value — an
+# EMPTY value means "switch nothing off", which is different from unset.
+DEFAULT_DISABLED_STRATEGIES = frozenset({"scalping"})
+
 
 def disabled_entry_strategies() -> frozenset:
-    """Strategies the operator has switched off as entry originators. Lower-cased.
+    """Strategies switched off as entry originators. Lower-cased.
 
     A comma-separated list (e.g. `Grid,Range`), read at CALL time — the
     `simulation_mode` rule: an operator who switches a strategy off expects the
-    next decision to see it, not the next restart. Default EMPTY.
+    next decision to see it, not the next restart.
+
+    UNSET means `DEFAULT_DISABLED_STRATEGIES` (Scalping, see above). SET — even
+    to an empty string — means exactly what it says, so `DISABLED_ENTRY_STRATEGIES=`
+    re-enables every strategy.
 
     THIS IS AN OPERATOR CONTROL, NOT LEARNING (invariant 5). Nothing in the
     system writes this variable; a human sets it. It only ever removes a
@@ -230,14 +248,16 @@ def disabled_entry_strategies() -> frozenset:
     is later switched off keeps its stop, target and exits (invariant 4).
 
     Added for the 2026-11-12 review (issue 3: Grid and Range were 9 of 14 live
-    closes with 0 wins). It is EMPTY by default on the evidence:
-    `measure_ema_trend_gate.py` put Grid and Range at -0.06R to -0.09R after the
-    live gates — among the LEAST bad of eleven strategies, all of which are
-    negative — so switching those two off leaves measurably worse ones to trade.
+    closes with 0 wins). Grid and Range are deliberately NOT in the default:
+    `measure_ema_trend_gate.py` put them among the LEAST bad of eleven strategies
+    after the live gates, and the 2026-12-10 replay has them near zero in one
+    window and positive in the other.
     """
     import os
 
-    raw = os.getenv(DISABLED_STRATEGIES_VAR) or ""
+    raw = os.environ.get(DISABLED_STRATEGIES_VAR)
+    if raw is None:
+        return DEFAULT_DISABLED_STRATEGIES
     return frozenset(p.strip().lower() for p in raw.split(",") if p.strip())
 
 

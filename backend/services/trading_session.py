@@ -247,6 +247,77 @@ def _persist() -> None:
 
 
 
+_history_tasks: set = set()
+
+
+def _record_history(session: "TradingSession") -> None:
+    """Mirror the session into Postgres `session_history`. Best-effort; never raises.
+
+    WHY (2026-12-10). The session lives in a JSON file on the backend VM. The
+    one-month review could read every trade in Supabase but not the session that
+    produced them — not the target, not when it was restarted, not how it ended —
+    so "it reached $10 and came back down" could not be lined up with the target
+    the operator had set. Scheduled as a task so the session loop never waits on
+    the database, and a failure is a log line, never a session error.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return  # no loop (a synchronous test); nothing to schedule on
+
+    snapshot = dict(
+        id=session.id, symbol=session.symbol,
+        watch_symbols=",".join(session.scan_list()),
+        leverage=session.leverage, capital_fraction=session.capital_fraction,
+        start_equity=session.start_equity, target_equity=session.target_equity,
+        floor_equity=session.floor_equity, status=session.status,
+        stop_reason=session.stop_reason, started_at=session.started_at,
+        finished_at=session.finished_at, analyses_run=session.analyses_run,
+        trades_opened=session.trades_opened,
+    )
+
+    async def _write() -> None:
+        try:
+            from backend.core.db import get_db_pool
+
+            pool = get_db_pool()
+            if pool is None:
+                return
+            import datetime as _dt
+
+            def _ts(v):
+                return (_dt.datetime.fromtimestamp(float(v), _dt.timezone.utc)
+                        if v is not None else None)
+
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO session_history
+                        (id, symbol, watch_symbols, tab, leverage, capital_fraction,
+                         start_equity, target_equity, floor_equity, status, stop_reason,
+                         started_at, finished_at, analyses_run, trades_opened, updated_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, now())
+                    ON CONFLICT (id) DO UPDATE SET
+                        status = EXCLUDED.status, stop_reason = EXCLUDED.stop_reason,
+                        finished_at = EXCLUDED.finished_at,
+                        analyses_run = EXCLUDED.analyses_run,
+                        trades_opened = EXCLUDED.trades_opened, updated_at = now()
+                    """,
+                    snapshot["id"], snapshot["symbol"], snapshot["watch_symbols"],
+                    _tab_for_session(), snapshot["leverage"], snapshot["capital_fraction"],
+                    snapshot["start_equity"], snapshot["target_equity"],
+                    snapshot["floor_equity"], snapshot["status"], snapshot["stop_reason"],
+                    _ts(snapshot["started_at"]), _ts(snapshot["finished_at"]),
+                    snapshot["analyses_run"], snapshot["trades_opened"],
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Session history not recorded for %s: %s", snapshot["id"], exc)
+
+    task = loop.create_task(_write())
+    _history_tasks.add(task)
+    task.add_done_callback(_history_tasks.discard)
+
+
 def _risk_coherence_for_resume():
     """The risk verdict, or None when it cannot be obtained.
 
@@ -1211,6 +1282,7 @@ def _finish(session: TradingSession, status: str, reason: str) -> None:
     session.finished_at = time.time()
     logger.warning("AUTONOMOUS SESSION %s ENDED (%s): %s", session.id, status, reason)
     _note(session, f"session ended — {status}: {reason}")
+    _record_history(session)
 
 
 # ---------------------------------------------------------------------------
@@ -1551,7 +1623,15 @@ async def start_session(
             f"A REAL-money session requires a MEASURED, coherent risk configuration "
             f"(verdict {_coherence.verdict}). {_coherence.reason}"
         )
-    if not _coherence.ok:
+    # `elif`, NOT `if` (fixed 2026-12-11). The RUN_UNTIL_TARGET branch above was
+    # added on 2026-11-02 on top of this older standalone check, which stayed a
+    # separate `if` — so with the switch ON the warning above was logged and then
+    # this line refused the session anyway. The documented behaviour ("the
+    # risk-coherence refusal at session start" is one of the brakes the switch
+    # turns off) never happened; found by starting a real session locally with
+    # the operator's own VaR 0.12 / drawdown 0.30. A source-only test asserted
+    # the name `_run_until_target()` was present and could not see the order.
+    elif not _coherence.ok:
         raise ValueError(_coherence.reason)
 
     _refusal = _untradeable_reason(symbol)
@@ -1707,6 +1787,7 @@ async def start_session(
     )
     _sessions[session.id] = session
     _persist()
+    _record_history(session)
 
     _tasks[session.id] = asyncio.create_task(_run_session(session.id))
     return session

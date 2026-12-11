@@ -56,6 +56,9 @@ const FIELD_FOR_ENV: Record<string, string> = {
   TRAILING_ACTIVATE_R: 'trailingActivateR',
   PARTIAL_TP_FRACTION: 'partialTpFraction',
   MAX_CONCURRENT_POSITIONS: 'maxConcurrentPositions',
+  PROFIT_LOCK_ENABLED: 'profitLockEnabled',
+  PROFIT_LOCK_START_PCT: 'profitLockStartPct',
+  PROFIT_LOCK_KEEP_PCT: 'profitLockKeepPct',
 };
 
 // Shown under the profit target so the operator can see the account effect of a
@@ -121,6 +124,24 @@ export function ExitRulesPanel() {
   const rules = data?.rules ?? {};
   const targetPct = Number.parseFloat(draft.PROFIT_TARGET_PCT ?? '0');
   const accountBasis = (draft.PROFIT_TARGET_BASIS ?? 'account') === 'account';
+  // The profit lock's worked example, recomputed from what the operator typed.
+  // Mirrors `backend/algorithms/profit_lock.locked_stop` (entry 70, target 72,
+  // price at 71.40), including its 5%-of-target steps, so the preview shows the
+  // level the monitor would actually set.
+  const lockOn = (draft.PROFIT_LOCK_ENABLED ?? 'off') === 'on';
+  const lockStart = Number.parseFloat(draft.PROFIT_LOCK_START_PCT ?? '35');
+  const lockKeep = Number.parseFloat(draft.PROFIT_LOCK_KEEP_PCT ?? '80');
+  const lockPreview = (() => {
+    if (!Number.isFinite(lockStart) || !Number.isFinite(lockKeep)) return null;
+    const entry = 70, target = 72, best = 71.4, distance = target - entry;
+    const startsAt = entry + distance * lockStart / 100;
+    if (best < startsAt) {
+      return `Example: entry 70, target 72 — the lock starts at ${startsAt.toFixed(2)}; at 71.40 it has not started yet.`;
+    }
+    const step = distance * 0.05;
+    const keep = Math.floor(((best - entry) * lockKeep / 100) / step + 1e-9) * step;
+    return `Example: entry 70, target 72 — starts at ${startsAt.toFixed(2)}; at 71.40 the stop moves to ${(entry + keep).toFixed(2)}.`;
+  })();
   const dirty = Object.entries(draft).some(([k, v]) => rules[k] && rules[k].value !== v);
 
   return (
@@ -187,6 +208,12 @@ export function ExitRulesPanel() {
           {/* What a price-move target actually does to the account, per leverage.
               "2%" is a PRICE move; the account effect is that times leverage, and
               an operator choosing a number should see both. */}
+          {env === 'PROFIT_LOCK_KEEP_PCT' && lockPreview && (
+            <div className="text-[10px] mt-1 mono" style={{ color: 'var(--text-secondary)' }}>
+              {lockPreview}{lockOn ? '' : ' (the lock is off — switch it on above to use it)'}
+            </div>
+          )}
+
           {env === 'PROFIT_TARGET_PCT' && targetPct > 0 && (
             <div className="text-[10px] mt-1 mono" style={{ color: 'var(--text-secondary)' }}>
               {/* Under "account" the target is fixed and the PRICE MOVE shrinks with

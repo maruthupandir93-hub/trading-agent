@@ -853,6 +853,51 @@ _EXIT_RULES: Dict[str, Dict[str, Any]] = {
             "what produced trades closing at 0.00."
         ),
     },
+    # THE PROFIT LOCK (2026-12-11, `algorithms/profit_lock.py`). The operator
+    # asked for it after watching trades reach good profit and close at 0.00 or
+    # a loss; 10 of 26 live closes did exactly that. Off by default; the operator
+    # switches it on here and chooses both percentages.
+    "PROFIT_LOCK_ENABLED": {
+        "label": "Profit lock",
+        "unit": "",
+        "default": "off",
+        "min": 0.0,
+        "max": 0.0,
+        "choices": ["off", "on"],
+        "help": (
+            "When on, a trade that has gone far enough toward its target can no "
+            "longer close at zero or a loss: the stop moves up behind it and keeps "
+            "a share of the best profit. Example with 35% / 80%: entry 70, target "
+            "72 — at 71.40 the stop moves to 71.10, so a fall from there closes in "
+            "profit. The target and the original stop are unchanged. Measured over "
+            "six months: win rate 31% -> 58% and smaller account losses at 10x, but "
+            "in strong trends fewer trades reach the full target."
+        ),
+    },
+    "PROFIT_LOCK_START_PCT": {
+        "label": "Profit lock starts at",
+        "unit": "% of the way to target",
+        "default": "35",
+        "min": 5.0,
+        "max": 95.0,
+        "help": (
+            "How far the price must go from entry toward the target before the "
+            "lock starts. 35% = +0.7R on the usual 2R target (entry 70, target 72: "
+            "starts at 70.70)."
+        ),
+    },
+    "PROFIT_LOCK_KEEP_PCT": {
+        "label": "Profit lock keeps",
+        "unit": "% of the best profit",
+        "default": "80",
+        "min": 10.0,
+        "max": 95.0,
+        "help": (
+            "How much of the best profit reached is protected. Higher keeps more "
+            "but leaves less room for a normal pullback. Measured: 80% did best; "
+            "50-60% was worse than no lock in the strict replay."
+        ),
+    },
     "PROFIT_TARGET_BASIS": {
         "label": "Target is a % of",
         "unit": "",
@@ -1076,6 +1121,9 @@ class ExitRulesRequest(BaseModel):
     trailingActivateR: float | None = Field(None, ge=0, le=10)
     partialTpFraction: float | None = Field(None, ge=0, le=1)
     maxConcurrentPositions: int | None = Field(None, ge=1, le=20)
+    profitLockEnabled: str | None = Field(None, pattern="^(on|off)$")
+    profitLockStartPct: float | None = Field(None, ge=5, le=95)
+    profitLockKeepPct: float | None = Field(None, ge=10, le=95)
 
 
 _REQUEST_TO_ENV = {
@@ -1087,6 +1135,9 @@ _REQUEST_TO_ENV = {
     "trailingActivateR": "TRAILING_ACTIVATE_R",
     "partialTpFraction": "PARTIAL_TP_FRACTION",
     "maxConcurrentPositions": "MAX_CONCURRENT_POSITIONS",
+    "profitLockEnabled": "PROFIT_LOCK_ENABLED",
+    "profitLockStartPct": "PROFIT_LOCK_START_PCT",
+    "profitLockKeepPct": "PROFIT_LOCK_KEEP_PCT",
 }
 
 

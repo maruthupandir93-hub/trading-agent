@@ -126,8 +126,15 @@ type Status = {
 // `trading_session._venue_minimum_refusal`).
 //
 // Ordered cheapest-minimum first, so the default is a coin that works.
+//
+// ADA/USDT REMOVED 2026-12-10 (`docs/new.md` section 5, item 4). Its price is so
+// low that one tick is a ~6.5 bps spread, and the liquidity specialist turns
+// that into a ~68% cut to the panel's confidence — so ADA needed a raw reading
+// above 0.56 to reach the 0.18 bar and NEVER traded: 194 decisions in 40 hours,
+// zero entries ever. It only spent one slot of every rotation. Re-add it here if
+// its spread ever tightens below ~2 bps.
 const SYMBOLS = [
-  'XRP/USDT', 'SOL/USDT', 'DOGE/USDT', 'ADA/USDT', 'SUI/USDT',
+  'XRP/USDT', 'SOL/USDT', 'DOGE/USDT', 'SUI/USDT',
   'LINK/USDT', 'LTC/USDT', 'AVAX/USDT', 'BNB/USDT', 'ETH/USDT',
 ] as const;
 

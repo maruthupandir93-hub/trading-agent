@@ -104,6 +104,9 @@ _GATES: Tuple[Tuple[str, str], ...] = (
     ("tradeable-universe", r"may be watched|not tradeable|untradeable"),
     ("strategy-approval", r"not approved for real money"),
     ("entry-proximity", r"chasing an extended"),
+    # 2026-12-10: `market_context.daily_long_refusal`. Before `counter-trend`
+    # so the daily rule is counted on its own and can be judged on its own.
+    ("daily-trend", r"daily trend is down"),
     ("counter-trend", r"counter-trend|counter to the ema trend|higher[- ]timeframe|htf"),
     ("fee-vs-edge", r"fee|round trip"),
     ("volatility-regime", r"volatility regime|volatility is"),

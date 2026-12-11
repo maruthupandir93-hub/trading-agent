@@ -207,6 +207,31 @@ async def test_the_check_runs_before_the_per_symbol_work(monkeypatch):
     assert "halts itself" in str(err.value)
 
 
+@pytest.mark.asyncio
+async def test_RUN_UNTIL_TARGET_really_skips_the_refusal(monkeypatch):
+    """With the switch on, the same self-halting configuration must NOT be
+    refused. It was: the switch's branch logged "not enforced" and a separate
+    `if` below it refused anyway (found 2026-12-11 by starting a real session).
+
+    Driven, not read: the untradeable-symbol refusal comes AFTER the coherence
+    check, so reaching it proves the coherence check let the session through —
+    without spawning a session loop.
+    """
+    from backend.services import trading_session as ts
+
+    monkeypatch.setenv("MAX_PORTFOLIO_VAR_FRACTION", "0.12")
+    monkeypatch.setenv("MAX_DRAWDOWN_FROM_HWM", "0.30")
+    monkeypatch.setenv("UNTRADEABLE_SYMBOLS", "BTC/USDT")
+    monkeypatch.setenv("RUN_UNTIL_TARGET", "true")
+
+    with pytest.raises(ValueError) as err:
+        await ts.start_session(
+            symbol="BTC/USDT", leverage=10, target_equity=100.0, start_amount=50.0,
+        )
+    assert "halts itself" not in str(err.value)
+    assert "BTC" in str(err.value)
+
+
 # ---------------------------------------------------------------------------
 # The regression that broke a real deployment
 # ---------------------------------------------------------------------------

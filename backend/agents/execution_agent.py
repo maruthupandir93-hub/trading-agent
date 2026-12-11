@@ -31,12 +31,24 @@ LARGE_ORDER_QTY_THRESHOLD = 10.0
 
 
 class CloseFill(float):
-    """Price-compatible close receipt retaining the venue's identity and size."""
-    def __new__(cls, price, *, order_id=None, filled_qty=None, exchange=None):
+    """Price-compatible close receipt retaining the venue's identity and size.
+
+    `closed_by_venue` is True when the exchange had ALREADY closed the position
+    (a resting stop or take-profit fired) and this receipt carries the exchange's
+    own fill rather than an order this process sent. The monitor uses it to
+    label the close by the order that actually filled (2026-12-10: two closes of
+    the reviewed month carried the monitor's later reason — "take-profit",
+    "max-holding-time" — on a fill that was really the break-even stop).
+    `fill_time_ms` is when that fill happened, when the exchange said.
+    """
+    def __new__(cls, price, *, order_id=None, filled_qty=None, exchange=None,
+                closed_by_venue=False, fill_time_ms=None):
         value = super().__new__(cls, price)
         value.order_id = order_id
         value.filled_qty = filled_qty
         value.exchange = exchange
+        value.closed_by_venue = bool(closed_by_venue)
+        value.fill_time_ms = fill_time_ms
         return value
 
 
@@ -1024,6 +1036,8 @@ class ExecutionAgent(BaseAgent):
 
             close_order_id = None
             close_exchange = None
+            closed_by_venue = False
+            venue_fill_ms = None
             if (tab == "paper" and self.simulation_mode and paper_testnet.enabled()
                     and not paper_testnet.active()):
                 logger.error("Demo close unavailable for %s; keeping position tracked", symbol)
@@ -1082,10 +1096,16 @@ class ExecutionAgent(BaseAgent):
                         since_ms=opened_ms,
                     )
                     close_exchange = f"{paper_testnet.venue_choice()}_testnet"
+                    closed_by_venue = True
                     if venue_fill and (venue_fill.get("price") or 0) > 0:
                         fill_price = float(venue_fill["price"])
                         if (venue_fill.get("qty") or 0) > 0:
                             qty = min(qty, float(venue_fill["qty"]))
+                        # The exchange's own order id, so the closing row says a
+                        # venue order stood behind it (it was NULL on every
+                        # resting-order close before 2026-12-10).
+                        close_order_id = venue_fill.get("order_id") or None
+                        venue_fill_ms = venue_fill.get("time_ms") or None
                         logger.warning(
                             "%s was ALREADY FLAT at %s -- its resting order closed it at "
                             "%.8g across %d fill(s)%s. Settling the book at the venue's "
@@ -1129,7 +1149,9 @@ class ExecutionAgent(BaseAgent):
                 )
             requests.pop(request_key, None)
             return CloseFill(fill_price, order_id=close_order_id,
-                             filled_qty=qty, exchange=close_exchange)
+                             filled_qty=qty, exchange=close_exchange,
+                             closed_by_venue=closed_by_venue,
+                             fill_time_ms=venue_fill_ms)
 
         from backend.services.venue import get_venue
 

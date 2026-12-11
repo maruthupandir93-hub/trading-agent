@@ -309,6 +309,11 @@ def backtest_strategy(
     # backtests stay comparable.
     max_holding_minutes: Optional[int] = None,
     trail_r: float = 0.0,
+    # THE PROFIT LOCK (`algorithms.profit_lock`), as (start_pct, keep_pct), or
+    # None for no lock. Left at the default it reads the LIVE switch, so a run
+    # with no arguments measures what production does — off unless the
+    # operator turned it on in Settings.
+    profit_lock: Any = "live",
 ) -> StrategyResult:
     """Walk the candles, take every signal, simulate under the live risk model.
 
@@ -317,6 +322,12 @@ def backtest_strategy(
     live must be measured on 120 bars, or the backtest tests a different function.
     """
     reward_per_r = target_mult / stop_mult  # +2.0 with the live 5.0/2.5
+
+    from backend.algorithms.profit_lock import locked_stop, settings as _lock_settings
+
+    if profit_lock == "live":
+        _cfg = _lock_settings()
+        profit_lock = (_cfg.start_pct, _cfg.keep_pct) if _cfg.enabled else None
 
     # THE HOLDING BOUND, CONVERTED TO BARS ONCE.
     #
@@ -412,6 +423,7 @@ def backtest_strategy(
             moved = (level - entry) if long else (entry - level)
             return moved / risk_per_unit_price
 
+        best_seen = entry   # the best price so far, for the profit lock
         for j in range(i + 1, n):
             high = float(candles[j]["high"])
             low = float(candles[j]["low"])
@@ -451,6 +463,16 @@ def backtest_strategy(
                         else best + trail_r * risk_per_unit_price
                     )
                     stop = max(stop, trailed) if long else min(stop, trailed)
+
+            # THE PROFIT LOCK — the same `locked_stop` the live monitor calls,
+            # moved after this bar resolved (the live monitor sees the ticks
+            # inside the bar; this is the kinder of the two replays measured).
+            if profit_lock is not None:
+                best_seen = max(best_seen, high) if long else min(best_seen, low)
+                lock = locked_stop("buy" if long else "sell", entry, target, best_seen,
+                                   profit_lock[0], profit_lock[1])
+                if lock is not None:
+                    stop = max(stop, lock) if long else min(stop, lock)
 
             # THE CLOCK, LAST. A position that reached neither level and is past
             # its strategy's horizon exits at the bar's close, which is the

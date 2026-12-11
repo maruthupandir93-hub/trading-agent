@@ -120,11 +120,15 @@ def _debate_direction(debate: Optional[Dict[str, Any]]) -> Optional[str]:
 # restart should write one more, because the operator reading the table after
 # a restart has not seen it.
 _scope_refusal_logged: Dict[str, float] = {}
-_SCOPE_REFUSAL_INTERVAL_S = 3600.0
+# Once per symbol per DAY (was per hour until 2026-12-10). The sentence never
+# changes while the graph owns entries, and at one per symbol per hour it was 22%
+# of every row the retention cap kept (447 of 2,032 in the reviewed window),
+# crowding out the graph's own refusals — the ones that explain a missed move.
+_SCOPE_REFUSAL_INTERVAL_S = 86400.0
 
 
 def _should_record_scope_refusal(symbol: str) -> bool:
-    """True at most once per symbol per hour. See the call site."""
+    """True at most once per symbol per day. See the call site."""
     now = time.time()
     last = _scope_refusal_logged.get(symbol)
     if last is not None and (now - last) < _SCOPE_REFUSAL_INTERVAL_S:
@@ -432,7 +436,8 @@ class SupervisorAgent(BaseAgent):
         from backend.services.execution_service import execution_enabled
 
         if execution_enabled():
-            # RECORDED ONCE PER SYMBOL PER HOUR, NOT ON EVERY TICK (F10).
+            # RECORDED ONCE PER SYMBOL PER DAY, NOT ON EVERY TICK (F10; was hourly
+            # until 2026-12-10 — see `_SCOPE_REFUSAL_INTERVAL_S`).
             #
             # This refusal is a CONSTANT while the flag is on, and
             # `_consider_trade` runs per symbol per tick — measured live, 2,366
@@ -443,7 +448,7 @@ class SupervisorAgent(BaseAgent):
             #
             # The refusal itself is still worth recording — "why did this path
             # not trade?" has to stay answerable — so it is throttled rather
-            # than dropped. The first one per symbol per hour is written; the
+            # than dropped. The first one per symbol per day is written; the
             # rest are counted in the log and nowhere else.
             if _should_record_scope_refusal(symbol):
                 await self._refuse(
@@ -459,7 +464,7 @@ class SupervisorAgent(BaseAgent):
             else:
                 logger.debug(
                     "Event-path entry for %s refused (graph owns entries); not "
-                    "re-recorded this hour.", symbol,
+                    "re-recorded today.", symbol,
                 )
             return
 

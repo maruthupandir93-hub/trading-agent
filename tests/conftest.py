@@ -325,7 +325,14 @@ def isolate_loss_brakes(monkeypatch):
     # Operator trading-logic switches (2026-11-13): the suite tests the code's
     # defaults, never whatever the operator's `.env` happens to select.
     for _name in ("DISABLED_ENTRY_STRATEGIES", "GRAPH_BREAKEVEN_AT_R",
-                  "REQUIRE_EMA_TREND_ALIGNMENT"):
+                  "REQUIRE_EMA_TREND_ALIGNMENT",
+                  # 2026-12-10 switches: the suite tests the code's defaults.
+                  "REQUIRE_DAILY_TREND_FOR_LONGS", "LET_WINNERS_RUN",
+                  "WINNER_TRAIL_R", "WINNER_MAX_HOLD_MIN", "TAKE_PROFIT_ORDER_TYPE",
+                  "TAKE_PROFIT_LIMIT_GRACE_S", "VENUE_CHECK_INTERVAL_S",
+                  "TAKE_PROFIT_ORDER_TYPE_REAL",
+                  "PROFIT_LOCK_ENABLED", "PROFIT_LOCK_START_PCT", "PROFIT_LOCK_KEEP_PCT",
+                  "DECISIONS_MIN_KEEP"):
         monkeypatch.delenv(_name, raising=False)
 
 
@@ -511,3 +518,37 @@ def isolate_agent_singletons():
     reset_position_monitor()
     reset_execution_agent()
     _clear_process_caches()
+
+
+@pytest.fixture(autouse=True)
+def isolate_ai_memory_file(monkeypatch, tmp_path):
+    """No test may write the REAL `backend/data/ai_memory.json` (2026-12-11).
+
+    That file is the live learning ledger: it feeds the daily-loss check, the
+    win rate and the Kelly input. Two tests reached it through the real
+    reflection path — `test_reset_paper::test_the_reset_clears_memory_not_just_storage`
+    and `test_review_critical::test_a_closed_position_does_not_raise_in_the_reflection_handler`
+    — so running the suite on the server would book a fake -2.50 SOL loss into
+    the account's own history. It already had on this checkout: the (gitignored)
+    file held exactly that row, dated 2026-11-04. Found by checking the file's
+    hash after every test.
+
+    Each test gets a private copy of the file's current contents, so a test that
+    reads the shipped default still sees one. Tests that point MEMORY_FILE
+    somewhere themselves still win: their monkeypatch runs after this one.
+    """
+    import shutil
+
+    from backend.services import ai_memory as _mem
+
+    # Its own sub-folder: tests that set up their own memory file use
+    # `tmp_path / "ai_memory.json"`, and sharing that path would hand them this
+    # pre-filled copy instead of the empty file they expect.
+    private_dir = tmp_path / "_isolated_ai_memory"
+    private_dir.mkdir(exist_ok=True)
+    private = private_dir / "ai_memory.json"
+    try:
+        shutil.copyfile(_mem.MEMORY_FILE, private)
+    except OSError:
+        pass  # absent is a legitimate starting state; the module creates it
+    monkeypatch.setattr(_mem, "MEMORY_FILE", str(private))

@@ -210,7 +210,8 @@ def stoppable(request, monkeypatch):
     sent: dict = {}
 
     async def _create(symbol, type_, side, amount, price, params):
-        sent.update(symbol=symbol, type=type_, side=side, amount=amount, params=dict(params))
+        sent.update(symbol=symbol, type=type_, side=side, amount=amount, price=price,
+                    params=dict(params))
         return {"id": "stop-1"}
 
     monkeypatch.setattr(v.private, "create_order", _create)
@@ -386,11 +387,12 @@ def test_a_testnet_client_reports_the_testnet_variable(monkeypatch):
 
 @pytest.mark.parametrize("stoppable", ["bybit", "binance"], indirect=True)
 @pytest.mark.asyncio
-async def test_the_take_profit_uses_the_unified_takeProfitPrice(stoppable):
+async def test_the_take_profit_uses_the_unified_takeProfitPrice(stoppable, monkeypatch):
     """`takeProfitPrice` is ccxt's unified TP trigger — TAKE_PROFIT_MARKET on
     Binance, a side-derived trigger on Bybit. Sending a bare `triggerPrice` here
     would be the same generic-trigger bug that stopped the Bybit STOP reaching the
-    venue at all."""
+    venue at all. (The trigger order is now opt-in: TAKE_PROFIT_ORDER_TYPE=market.)"""
+    monkeypatch.setenv("TAKE_PROFIT_ORDER_TYPE", "market")
     result = await stoppable.place_take_profit(
         symbol="SOL/USDT", side="sell", qty=0.15, take_profit_price=110.0
     )
@@ -403,7 +405,8 @@ async def test_the_take_profit_uses_the_unified_takeProfitPrice(stoppable):
 
 @pytest.mark.parametrize("stoppable", ["bybit", "binance"], indirect=True)
 @pytest.mark.asyncio
-async def test_the_take_profit_triggers_on_the_mark_price(stoppable):
+async def test_the_take_profit_triggers_on_the_mark_price(stoppable, monkeypatch):
+    monkeypatch.setenv("TAKE_PROFIT_ORDER_TYPE", "market")
     await stoppable.place_take_profit(
         symbol="SOL/USDT", side="sell", qty=0.15, take_profit_price=110.0
     )
@@ -422,6 +425,38 @@ async def test_the_take_profit_is_reduce_only_and_on_the_resolved_perpetual(stop
     )
     assert stoppable._sent["symbol"] == "SOL/USDT:USDT"    # resolved, not spot
     assert stoppable._sent["params"].get("reduceOnly") is True
+
+
+@pytest.mark.parametrize("stoppable", ["bybit", "binance"], indirect=True)
+@pytest.mark.asyncio
+async def test_the_take_profit_is_a_reduce_only_LIMIT_at_the_target_by_default(stoppable):
+    """2026-12-10: a trigger-market TP filled up to 1R short of its target on the
+    demo book. The default is now a reduce-only GTC limit AT the target — it
+    cannot fill worse — with no trigger parameter at all."""
+    result = await stoppable.place_take_profit(
+        symbol="SOL/USDT", side="sell", qty=0.15, take_profit_price=110.0
+    )
+    assert result.ok is True
+    sent = stoppable._sent
+    assert sent["type"] == "limit"
+    assert sent["price"] == "110.00"
+    assert sent["params"]["timeInForce"] == "GTC"
+    assert "takeProfitPrice" not in sent["params"]
+    assert "stopLossPrice" not in sent["params"]
+    assert sent["params"].get("reduceOnly") is True or sent["params"].get("positionIdx") == 0
+
+
+@pytest.mark.parametrize("stoppable", ["binance"], indirect=True)
+@pytest.mark.asyncio
+async def test_a_MAINNET_take_profit_keeps_the_trigger_order(stoppable, monkeypatch):
+    """Only testnets get the limit by default (`services/exit_orders`)."""
+    monkeypatch.delenv("TAKE_PROFIT_ORDER_TYPE_REAL", raising=False)
+    monkeypatch.setattr(stoppable, "testnet", False)
+    await stoppable.place_take_profit(
+        symbol="SOL/USDT", side="sell", qty=0.15, take_profit_price=110.0
+    )
+    assert stoppable._sent["type"] == "market"
+    assert stoppable._sent["params"]["takeProfitPrice"] == "110.00"
 
 
 @pytest.mark.asyncio

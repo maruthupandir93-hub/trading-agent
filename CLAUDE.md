@@ -3899,6 +3899,122 @@ list, and cash 5.00 + realised = the book to the cent. A $5 six-coin session
 rotated every ~35s and refused every setup (panel NEUTRAL at 0.00-0.17 in a
 Range market) — it opened nothing, which is the gates working, not a fault.
 
+### The 2026-12-10 one-month review — $5 → $10.38 → $4.58, and what was changed
+
+`docs/new.md`. 26 closed trades, 10 Nov – 10 Dec, while every coin fell 27-36%.
+The 18 shorts made +7.06R; the 8 longs lost all 8 (-7.50R, more than the whole
+fall from the peak). Measured on a six-month replay (16,636 trades, real signal
+functions, every live gate, non-overlapping, net of fees) before anything shipped:
+
+* **A LONG is refused while the DAILY trend is down** (`market_context.daily_trend`
+  / `daily_long_refusal`, gate in `risk_gateway.gate` after the EMA gate,
+  `REQUIRE_DAILY_TREND_FOR_LONGS`, default ON, `daily_trend=` in the entry
+  snapshot). Every losing long was taken in a 2-3 day bounce that flipped 1h AND
+  4h — both trend gates passed all 8. Refused longs were the worst group in all
+  four periods (-0.14R to -0.73R per trade). **The short-side mirror is NOT built:
+  it removed the better shorts in two of three periods.** `"1d"` is fetched for
+  the symbol beside `TIMEFRAMES`, never inside it, so `_multi_timeframe_trend` is
+  unchanged.
+* **Scalping is off when `DISABLED_ENTRY_STRATEGIES` is UNSET** (set-but-empty
+  re-enables all). The only strategy negative in both windows (z -4.9, -4.2).
+  Breakout won the month and LOST the five months before — "Breakout only" is not
+  a fix.
+* **On the demo/testnet the take-profit rests as a reduce-only GTC LIMIT at the
+  target** (`services/exit_orders`, `TAKE_PROFIT_ORDER_TYPE=market` restores the
+  trigger). The demo filled TP-market orders up to 1.06R short. A touched target
+  waits `TAKE_PROFIT_LIMIT_GRACE_S` (20) for the limit before a market close; a
+  stop on the same tick is never delayed. **MAINNET KEEPS THE TRIGGER ORDER**
+  (`TAKE_PROFIT_ORDER_TYPE_REAL`, default market): the live branch of
+  `close_position` has NO "venue already flat" handling, so a resting limit that
+  routinely fills first would leave the monitor's reduce-only close refused and
+  retried forever — F1 on real money. Do not flip it until that path can settle
+  a venue-made close.
+* **An exchange-side close is noticed within a minute** (`_maybe_check_venue`,
+  `VENUE_CHECK_INTERVAL_S`), only for entries that really filled on the demo
+  (`entry_exchange` ends `_testnet`, or a resting `algo:` stop after a restart) —
+  a paper entry that fell back to a simulation must never be "closed because the
+  exchange is flat". The close is LABELLED BY THE ORDER THAT FILLED
+  (`_venue_exit_label`, `CloseFill.closed_by_venue`) and carries the exchange's
+  order id: two closes of the month said "take-profit"/"max-holding-time" on what
+  was really the break-even stop, and 17 of 26 closes had `exchange_order_id` NULL.
+* **`LET_WINNERS_RUN` (default OFF).** `TRAILING_STOP_R` never removed the 2R
+  ceiling — its comment said it did; `_check_price` always closed at
+  `take_profit`. In this mode: no 2R exit and no resting TP, break-even then
+  `WINNER_TRAIL_R` (1.2R ≈ 3 ATR) behind the peak from +1R, and the strategy clock
+  gives way to `WINNER_MAX_HOLD_MIN` once +1R is reached. Per trade it was never
+  worse than today's exits in four periods (+0.003R to +0.149R); in a one-slot
+  10x/100% dollar simulation it did not reliably finish higher. Demo-test 30+
+  trades before trusting it.
+* Retention keeps `DECISIONS_MIN_KEEP` (15,000, ~10 days) — 2,000 was ~40 hours
+  and the missed 3-5 Dec crash could not be explained. The event path's constant
+  refusal is recorded once per symbol per DAY. Sessions are mirrored into
+  `session_history`. ADA left the panel's coin list (one-tick spread ≈ 68%
+  confidence cut; never traded).
+
+**FOUND BY RUNNING IT (2026-12-11), not by the suite:**
+* **The daily rule was inert off the demo mirror.** With the mirror off and
+  `USE_TESTNET=true`, `fetch_klines` goes through ccxt's sandbox, which serves ~10
+  daily candles (and ~56 4h). Every daily trend read "unknown" and no long was
+  ever refused. `validate_market_data` now falls back to Binance's public futures
+  daily klines when the source returns < `DAILY_MIN_CANDLES` (60) — never on a run
+  whose 15m candles failed. With the mirror on (the live server) the demo host
+  serves 120 and the fallback is unused. Driven through the REAL `gate()` on live
+  data: LTC's long passed the 1h/4h AND EMA gates and was refused only by
+  `DailyTrendForLongs` — the bounce case exactly.
+* **The exchange-flat check acts only on two agreeing reads** (3s apart), and
+  not in the first interval after a fill: acting on "flat" first sends a
+  reduce-only close, which would close a position the venue really holds if one
+  lagging read were wrong.
+* **Two tests wrote the REAL `backend/data/ai_memory.json`** (gitignored, but the
+  live ledger behind the daily-loss check and Kelly) — found by hashing it after
+  every test. The operator's checkout already held the fake -2.50 SOL row they
+  write, dated 2026-11-04; check the server's copy if the suite was ever run there.
+  `conftest.isolate_ai_memory_file` gives each test a private copy, in its own
+  sub-folder (sharing `tmp_path/ai_memory.json` collided with tests that set up
+  an empty one and failed nine of them).
+
+**THE ONE THING NOT CHANGED, AND WHY THE BALANCE STILL SWINGS.** At 100% × 10x
+each stop costs 10 × the stop distance — 8-29% of the account this month. At
+~15% per trade a 2:1 payoff needs >~42% winners for the account to grow at all;
+every month of the replay rose then fell 79-99% from its peak. That is the
+operator's chosen sizing and was left alone. `tests/test_review_2026_12_10.py`.
+
+### The profit lock, and RUN_UNTIL_TARGET's refusal that never switched off (2026-12-11)
+
+**THE PROFIT LOCK** (`algorithms/profit_lock.py`, operator request). The complaint:
+"entry 70, target 72, I saw 71.4, hours later it closed at 70 or below". Measured:
+10 of 26 live closes reached +0.5R and ended at zero or a loss (-$5.80); below +1R
+nothing protected profit and at +1R the stop only went to break-even (~0.00 after
+fees). Once the best price is `PROFIT_LOCK_START_PCT` (35) of the way to target, the
+stop goes to entry + `PROFIT_LOCK_KEEP_PCT` (80)% of the best profit, in 5%-of-target
+steps (each move replaces the exchange's resting stop), via `tighten_stop` so it can
+never loosen. Closes are labelled `profit-lock`. **OFF by default** —
+`PROFIT_LOCK_ENABLED`, switched on in Settings -> Exit rules, which also takes both
+percentages. ONE function, two callers: the monitor (`_apply_profit_lock`) and
+`core/strategy_backtest` (`profit_lock=` defaults to the LIVE switch), so the
+backtest measures what runs.
+
+Measured before building (six months, every live gate, 10x x 100% sizing): account
+change per trade -1.75% -> -1.03% (kind replay) / -2.01% -> -1.34% (strict: each
+candle hits its best first, then falls); win rate 31% -> 58%. 50-60% keep was WORSE
+than no lock in the strict replay — the operator chooses, the help text says so.
+The 26 live trades on real 1m candles: +$1.06 -> +$5.29, wins 10 -> 17. The cost:
+fewer full 2R targets in strong trends (last month +0.085R -> +0.024R, strict). It
+cuts losses; the entries still have no proven edge.
+
+**`RUN_UNTIL_TARGET=true` NEVER SKIPPED THE COHERENCE REFUSAL.** Its branch logged
+"not enforced" and a standalone `if not _coherence.ok: raise` below it — written
+earlier, never joined to the chain — refused the session anyway. The operator's own
+VaR 0.12 / drawdown 0.30 could not start a session with the switch on. Now `elif`.
+The old test only asserted the NAME `_run_until_target()` appeared in the source;
+`test_risk_coherence.py::test_RUN_UNTIL_TARGET_really_skips_the_refusal` drives it.
+
+**A LOCAL LIVE-PRICE RUN (real backend, local Postgres, paper only, no exchange
+keys, Telegram off):** 153 analyses over 1.5 hours on nine coins, zero trades — the
+panel's specialists disagreed (momentum/funding long, flow/news short) and netted
+0.02-0.16 against the 0.18 bar. That is the panel staying out of a sideways market,
+matching the live server's 8-10 Dec refusals, not a fault.
+
 ### The two rows of the review's measurement table that had nothing behind them
 
 Section 6 lists six things the agent should measure. Four already existed:
@@ -4125,7 +4241,7 @@ script does NOT help even though every worker inherits it.
 config exists) — it is not part of the verification loop.
 
 ```bash
-.venv/Scripts/python.exe -m pytest -q   # backend; 2672 passed + 2 skipped, must all pass (~5.5 min)
+.venv/Scripts/python.exe -m pytest -q   # backend; 2729 passed + 2 skipped, must all pass (~5.5 min)
 ```
 
 **Network: `api.binance.com` IS reachable from this machine.** This note

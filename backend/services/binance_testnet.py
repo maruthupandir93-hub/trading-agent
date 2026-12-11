@@ -324,6 +324,12 @@ async def recent_exit_fill(
     realized = 0.0
     commission = 0.0
     last_ms = 0
+    # THE EXCHANGE'S OWN ORDER ID FOR THIS CLOSE (2026-12-10). Every close done by
+    # a resting order used to be written with `exchange_order_id` NULL — 17 of 26
+    # closes in the reviewed month — so a row could not show that the exchange,
+    # not this process, had closed it. The id of the latest fill is the order
+    # that finished the close.
+    last_order_id = None
     for r in chosen:
         q = _f(r.get("qty")) or 0.0
         px = _f(r.get("price")) or 0.0
@@ -333,7 +339,10 @@ async def recent_exit_fill(
         total_cost += q * px
         realized += _f(r.get("realizedPnl")) or 0.0
         commission += _f(r.get("commission")) or 0.0
-        last_ms = max(last_ms, int(r.get("time") or 0))
+        t = int(r.get("time") or 0)
+        if t >= last_ms and r.get("orderId") is not None:
+            last_order_id = str(r.get("orderId"))
+        last_ms = max(last_ms, t)
     if total_qty <= 0:
         return None
 
@@ -343,6 +352,7 @@ async def recent_exit_fill(
         "realizedPnl": realized,
         "commission": commission,
         "time_ms": last_ms,
+        "order_id": last_order_id,
         "matched_order": matched,
         "fills": len(chosen),
     }
@@ -685,11 +695,63 @@ async def place_take_profit(
     The asymmetry is deliberate and is the live path's: an unprotected downside
     is a loss that runs, while a missed target is only an upside not captured,
     and the in-process monitor still takes it the moment the process is alive.
+
+    A reduce-only LIMIT at the target by default (`services/exit_orders`): the
+    demo book filled TAKE_PROFIT_MARKET orders up to 1R short of their target.
     """
+    from backend.services.exit_orders import take_profit_order_type
+
+    if take_profit_order_type() == "limit":
+        return await _limit_take_profit(
+            symbol=symbol, side=side, qty=qty, price=take_profit_price,
+            client_order_id=client_order_id,
+        )
     return await _conditional(
         symbol=symbol, side=side, qty=qty, trigger=take_profit_price,
         order_type="TAKE_PROFIT_MARKET", client_order_id=client_order_id,
     )
+
+
+async def _limit_take_profit(
+    *, symbol: str, side: str, qty: float, price: float,
+    client_order_id: Optional[str] = None,
+) -> TestnetOrder:
+    """A reduce-only GTC LIMIT at the target, on the regular order endpoint.
+
+    GTC rather than post-only (GTX): if price has already crossed the target by
+    the time this is placed, GTX would REJECT it, while GTC fills at once at the
+    target or better — which is the outcome wanted. Its id is a plain order id
+    (no `algo:` prefix), so `cancel_order` addresses `/fapi/v1/order`.
+    """
+    if side.lower() not in ("buy", "sell"):
+        return TestnetOrder(ok=False, error="side must be buy or sell")
+    if not _f(price) or float(price) <= 0:
+        return TestnetOrder(ok=False, error="limit price must be positive and finite")
+    bsym = to_binance_symbol(symbol)
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        rules = await _instrument_rules(client, symbol)
+        if not rules:
+            return TestnetOrder(ok=False, error="instrument filters unavailable; order not sent")
+        quantity = _quantise(qty, rules)
+        if quantity is None:
+            return TestnetOrder(ok=False, error=f"quantity {qty} below {bsym} minimum")
+        params: Dict[str, Any] = {
+            "symbol": bsym,
+            "side": "BUY" if side.lower() == "buy" else "SELL",
+            "type": "LIMIT",
+            "timeInForce": "GTC",
+            "price": _quantise_price(price, rules),
+            "quantity": quantity,
+            "reduceOnly": "true",
+        }
+        if client_order_id:
+            params["newClientOrderId"] = client_order_id[:36]
+        ok, body = await _signed(client, "POST", "/fapi/v1/order", params)
+    if not ok:
+        return TestnetOrder(ok=False, error=str(body))
+    if not isinstance(body, dict) or not body.get("orderId"):
+        return TestnetOrder(ok=False, error="missing order id")
+    return TestnetOrder(ok=True, order_id=str(body["orderId"]), raw=body)
 
 
 async def cancel_order(order_id: str, symbol: str) -> bool:

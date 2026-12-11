@@ -1057,6 +1057,37 @@ BEGIN
     ));
 END $$;
 
+-- ---------------------------------------------------------------------
+-- session_history — a durable record of every autonomous session (2026-12-10).
+--
+-- The session itself lives in `.data/trading_sessions.json` on the backend VM,
+-- which nothing outside that machine can read. The one-month review could not
+-- tell when the operator's target was set, whether $10.38 had reached it, or
+-- when a session was restarted — the ledger shows only trades. This mirrors the
+-- session's identity, its amounts and how it ended. Written by
+-- `trading_session._record_history` on start and on finish; best-effort, never
+-- on the trading path. Backend-owned, like SECTION 3b.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS session_history (
+  id               text PRIMARY KEY,
+  symbol           text NOT NULL,
+  watch_symbols    text,
+  tab              text,
+  leverage         numeric,
+  capital_fraction numeric,
+  start_equity     numeric,
+  target_equity    numeric,
+  floor_equity     numeric,
+  status           text NOT NULL,
+  stop_reason      text,
+  started_at       timestamptz NOT NULL,
+  finished_at      timestamptz,
+  analyses_run     integer,
+  trades_opened    integer,
+  updated_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_session_history_started ON session_history (started_at DESC);
+
 
 -- ============================================================================
 -- SECTION 4 — VIEWS: Paper vs Real trade separation

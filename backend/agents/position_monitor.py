@@ -177,8 +177,13 @@ def PARTIAL_TP_FRACTION() -> float:
 # system widened its stop to survive back into stop-outs.
 #
 # DISTANCE 1.0R BY DEFAULT: the stop follows one full unit of initial risk behind
-# the best price seen. At +2R the stop sits at +1R, so the target is no longer a
-# ceiling — the position can run while giving back at most 1R from its peak.
+# the best price seen. At +2R the stop sits at +1R.
+#
+# CORRECTED 2026-12-10: this note used to end "so the target is no longer a
+# ceiling — the position can run". That was never true. `_check_price` closes at
+# `take_profit` (the 2R target) whenever price reaches it, trail or no trail, so
+# this trail only operates between +1R and +2R. The mode that removes the
+# ceiling is LET_WINNERS_RUN, below.
 #
 # TRAILING_STOP_R() = 0 disables the trail entirely (back to fixed stop + target).
 # FIXED PROFIT TARGET, as a percentage of the ENTRY PRICE. 0 disables it.
@@ -343,6 +348,63 @@ def TRAILING_STOP_R() -> float:
 def TRAILING_ACTIVATE_R() -> float:
     """Profit, in R, before the trail arms."""
     return _env_float("TRAILING_ACTIVATE_R", 1.0)
+
+
+# ---------------------------------------------------------------------------
+# LET WINNERS RUN (2026-12-10 one-month review, `docs/new.md` section 4.4)
+# ---------------------------------------------------------------------------
+#
+# THE 2R CEILING HAD NO SWITCH. `TRAILING_STOP_R` moves the stop behind the best
+# price after +1R, but `_check_price` still closes at `take_profit` (the 2R
+# target) whenever price reaches it — the trail only ever operated between +1R
+# and +2R. So in a month where coins moved 10-30% in a few days, no trade could
+# make more than about 2R, and five trades that reached +1.1R to +1.9R ended at
+# zero or below.
+#
+# With LET_WINNERS_RUN on:
+#   * the 2R target is NOT enforced in-process and NOT placed at the exchange;
+#   * from +1R the stop moves to break-even and then follows the best price at
+#     WINNER_TRAIL_R x the initial risk (default 1.2R = 3 x ATR(15m) at the
+#     2.5-ATR stop), through `tighten_stop`, so it can never widen and the
+#     exchange's resting stop moves with it;
+#   * once +1R has been reached the strategy's time limit no longer applies; a
+#     WINNER_MAX_HOLD_MIN ceiling (default 7 days) does.
+#
+# MEASURED, on the same entries (six months, 10 coins, every live gate, net of
+# fees), change per trade against today's exits: +0.003R, +0.099R, +0.024R and
+# +0.149R across four periods — never worse, clearly better in trending
+# periods. In a one-position dollar simulation at 10x/100% it did NOT reliably
+# finish higher (fewer, longer trades; sizing dominates). That is why it is
+# OFF by default and meant to be run on the demo account for 30+ trades first.
+
+def LET_WINNERS_RUN() -> bool:
+    raw = (os.getenv("LET_WINNERS_RUN") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def WINNER_TRAIL_R() -> float:
+    return max(0.1, _env_float("WINNER_TRAIL_R", 1.2))
+
+
+def WINNER_MAX_HOLD_MIN() -> int:
+    return int(max(60.0, _env_float("WINNER_MAX_HOLD_MIN", 10080.0)))
+
+
+# HOW OFTEN A MIRRORED POSITION ASKS THE EXCHANGE WHETHER IT STILL EXISTS.
+#
+# A resting stop or take-profit can close the position AT THE EXCHANGE and
+# nothing tells this process (the Binance demo has no order stream). In the
+# reviewed month that happened twice: the XRP short's break-even stop filled at
+# about 01:08 and this process kept the "open" position — and the only position
+# slot — until 05:58, then booked it as "take-profit". One cheap read per minute
+# per position closes that gap to a minute.
+def VENUE_CHECK_INTERVAL_S() -> float:
+    return max(15.0, _env_float("VENUE_CHECK_INTERVAL_S", 60.0))
+
+
+# Gap between the two "flat" reads that must agree before a venue close is acted on.
+VENUE_CONFIRM_DELAY_S = 3.0
+
 
 
 # HOW MANY CONSECUTIVE FAILED CLOSES BEFORE THIS BECOMES A CRITICAL.
@@ -518,6 +580,26 @@ class _Tracked:
         # after a restart a moved stop reads as plain `stop-loss` — the label
         # that claims least.
         "stop_moved",
+        # 2026-12-10, all in-memory only:
+        #   tp_is_limit       the resting take-profit is a LIMIT at the target
+        #                     (`services/exit_orders`), so a touched target is
+        #                     given a moment to fill at its own price before a
+        #                     market close. None after a restart = no wait.
+        #   target_touched_at monotonic time this process first saw the target
+        #                     while that limit rested.
+        #   venue_checked_at  monotonic time of the last "is the exchange still
+        #                     holding this?" check (see `_maybe_check_venue`).
+        "tp_is_limit",
+        "target_touched_at",
+        "venue_checked_at",
+        #   entry_exchange    the exchange label on the ENTRY fill. "<venue>_testnet"
+        #                     means the demo exchange really holds this position;
+        #                     a paper fill that fell back to a simulation does not,
+        #                     and must never be "closed because the exchange is flat".
+        "entry_exchange",
+        #   profit_locked     True once the PROFIT LOCK has moved the stop into
+        #                     profit, so the close is labelled `profit-lock`.
+        "profit_locked",
     )
 
     def __init__(self, **kw):
@@ -675,6 +757,10 @@ class PositionMonitorAgent(BaseAgent):
         # on the exchange is in flight, and without this the same position
         # would be closed twice.
         self._closing: set = set()
+        # Positions with an "is the exchange still holding this?" check in
+        # flight, and the background tasks running those checks (2026-12-10).
+        self._venue_checking: set = set()
+        self._venue_tasks: set = set()
         # F24: one venue-side stop replacement at a time per position, a fresh
         # client id per placement, and a strong reference to the in-flight task.
         self._stop_locks: Dict[str, asyncio.Lock] = {}
@@ -1594,6 +1680,13 @@ class PositionMonitorAgent(BaseAgent):
         """
         if not _venue_backed(pos) or pos.take_profit is None:
             return
+        if LET_WINNERS_RUN():
+            # No ceiling in this mode — a resting take-profit would be one.
+            logger.info(
+                "LET_WINNERS_RUN is on: no resting take-profit for %s; the trailing "
+                "stop is the exit.", pos.symbol,
+            )
+            return
 
         venue = _venue_for(pos)
         if not venue.has_credentials():
@@ -1632,6 +1725,13 @@ class PositionMonitorAgent(BaseAgent):
 
         if result.ok:
             pos.tp_order_id = result.order_id
+            from backend.services.exit_orders import take_profit_order_type
+
+            # The same rule the venue used to choose the order: demo/testnet ->
+            # limit by default, mainnet -> trigger-market by default.
+            pos.tp_is_limit = take_profit_order_type(
+                real=not getattr(venue, "testnet", False)
+            ) == "limit"
             logger.info(
                 "Resting take-profit placed at %s for %s %s @ %s (order %s). The target is "
                 "now captured even if this process stops.",
@@ -2166,6 +2266,11 @@ class PositionMonitorAgent(BaseAgent):
         tracked = _Tracked(
             tar_id=tar_id,
             symbol=event.symbol,
+            entry_exchange=getattr(event, "exchange", None),
+            # The first "is the exchange still holding this?" check waits one
+            # interval after the fill: a position read in the same second as its
+            # entry is the read most likely to lag the fill.
+            venue_checked_at=time.monotonic(),
             side=event.side,
             tab=approved["tab"],
             qty=event.fill_quantity,
@@ -2239,6 +2344,35 @@ class PositionMonitorAgent(BaseAgent):
                 hit_stop = pos.stop_loss is not None and price >= pos.stop_loss
                 hit_target = pos.take_profit is not None and price <= pos.take_profit
 
+            # HAS THE EXCHANGE ALREADY CLOSED IT? At most once a minute, in the
+            # background, for a position with a resting order at the demo venue.
+            self._maybe_check_venue(pos, price)
+
+            # LET WINNERS RUN: the 2R target is not an exit in this mode. The
+            # stop still is, and it trails (see `_apply_winner_trail`).
+            if hit_target and LET_WINNERS_RUN():
+                hit_target = False
+
+            # A LIMIT TAKE-PROFIT IS RESTING AT THE TARGET: give it a moment to
+            # fill at its own price before closing at market. Without this the
+            # monitor's market close usually wins the race on the same tick and
+            # the limit is cancelled unused — which would bring back exactly the
+            # thin-book fills it exists to avoid. A stop on the same tick still
+            # takes precedence (checked below), and after the grace period the
+            # market close goes ahead as before.
+            if hit_target and not hit_stop and pos.tp_is_limit and pos.tp_order_id:
+                from backend.services.exit_orders import tp_limit_grace_s
+
+                now_m = time.monotonic()
+                if pos.target_touched_at is None:
+                    pos.target_touched_at = now_m
+                    self._maybe_check_venue(pos, price, force=True)
+                if now_m - pos.target_touched_at < tp_limit_grace_s():
+                    continue
+            elif not hit_target:
+                # Price left the target: a later touch gets the full grace again.
+                pos.target_touched_at = None
+
             if not hit_stop and not hit_target:
                 # ---- TIME EXIT: this is no longer the trade that was entered --
                 #
@@ -2258,6 +2392,11 @@ class PositionMonitorAgent(BaseAgent):
                 #
                 # This only ever CLOSES, so invariant 4 is untouched.
                 bound = self._max_holding_minutes(pos)
+                # A winner being allowed to run is not stuck: once it has reached
+                # +1R the strategy's clock gives way to the WINNER_MAX_HOLD_MIN
+                # ceiling. Below +1R the strategy's own bound still applies.
+                if bound and LET_WINNERS_RUN() and self._reached_one_r(pos):
+                    bound = WINNER_MAX_HOLD_MIN()
                 if bound:
                     held = self._held_minutes(pos)
                     if held is not None and held >= bound:
@@ -2329,6 +2468,8 @@ class PositionMonitorAgent(BaseAgent):
                 # trailed stop too; making it wait a tick leaves the runner at
                 # break-even while price is at its peak.
                 self._apply_trailing_stop(pos, price)
+                self._apply_winner_trail(pos, price)
+                self._apply_profit_lock(pos, price)
                 continue
 
             # Stop takes precedence when a single tick spans both levels. A
@@ -2383,7 +2524,9 @@ class PositionMonitorAgent(BaseAgent):
         band = 0.05 * pos.initial_risk if (pos.initial_risk or 0) > 0 \
             else abs(pos.entry_price) * 1e-4
         if beyond > band:
-            return "trailing-stop"
+            # The operator's profit lock moved it there: say so, because "trailing
+            # stop" would credit a mechanism that is switched off.
+            return "profit-lock" if getattr(pos, "profit_locked", None) else "trailing-stop"
         if beyond >= -band:
             return "breakeven-stop"
         return "stop-loss"
@@ -2575,6 +2718,192 @@ class PositionMonitorAgent(BaseAgent):
             return None
         move = (price - pos.entry_price) if pos.side == "buy" else (pos.entry_price - price)
         return move / pos.initial_risk
+
+    # ------------------------------------------------------------------
+    # 2026-12-10: exchange-side closes, and letting winners run
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _demo_venue_holds(pos: "_Tracked") -> bool:
+        """Did the ENTRY really fill on the demo exchange?
+
+        A paper entry the mirror could not place falls back to a simulated fill
+        (paper_testnet property 3), and the demo account then holds nothing —
+        a "flat" answer for that position would be true and meaningless. Only a
+        fill labelled `<venue>_testnet`, or a resting demo algo order after a
+        restart, says the exchange holds the position.
+        """
+        if pos.tab != "paper":
+            return False
+        if str(pos.entry_exchange or "").endswith("_testnet"):
+            return True
+        return str(pos.stop_order_id or "").startswith("algo:")
+
+    def _maybe_check_venue(self, pos: "_Tracked", price: float, *, force: bool = False) -> None:
+        """Schedule, at most once per VENUE_CHECK_INTERVAL_S(), a check that the
+        demo exchange still holds this position. Never blocks the tick; never raises.
+        """
+        try:
+            if not (pos.stop_order_id or pos.tp_order_id) or not self._demo_venue_holds(pos):
+                return
+            if pos.tar_id in self._closing or pos.tar_id in self._venue_checking:
+                return
+            from backend.services import paper_testnet
+
+            if not paper_testnet.active():
+                return
+            now_m = time.monotonic()
+            if (not force and pos.venue_checked_at is not None
+                    and now_m - pos.venue_checked_at < VENUE_CHECK_INTERVAL_S()):
+                return
+            pos.venue_checked_at = now_m
+            self._venue_checking.add(pos.tar_id)
+            task = asyncio.get_running_loop().create_task(
+                self._check_venue_closed(pos.tar_id, price)
+            )
+            self._venue_tasks.add(task)
+            task.add_done_callback(self._venue_tasks.discard)
+        except Exception as exc:  # noqa: BLE001 - a check must never break the tick loop
+            self._venue_checking.discard(getattr(pos, "tar_id", None))
+            logger.debug("Venue check not scheduled for %s: %s", getattr(pos, "symbol", "?"), exc)
+
+    async def _check_venue_closed(self, tar_id: str, price: float) -> None:
+        """If the exchange no longer holds the position, settle it NOW.
+
+        Only a definite "flat" (True) acts — None ("could not ask") and False
+        ("still holding") change nothing, the three-valued rule this codebase has
+        paid for several times. The close goes through `_close`, which finds the
+        venue flat, books the exchange's OWN fill and labels the close by the
+        order that actually filled (`_venue_exit_label`).
+        """
+        try:
+            pos = self._open.get(tar_id)
+            if pos is None or tar_id in self._closing:
+                return
+            from backend.services import paper_testnet
+
+            flat = await paper_testnet.venue_flat(pos.symbol)
+            if flat is not True:
+                return
+            # CONFIRMED BY A SECOND READ. Acting on "flat" sends a reduce-only
+            # close first (`close_position`), and if one lagging read were wrong
+            # that order would close a position the exchange really holds. Two
+            # reads a few seconds apart must agree before anything happens.
+            await asyncio.sleep(VENUE_CONFIRM_DELAY_S)
+            if await paper_testnet.venue_flat(pos.symbol) is not True:
+                return
+            pos = self._open.get(tar_id)
+            if pos is None or tar_id in self._closing:
+                return
+            logger.warning(
+                "%s is no longer held at the exchange: a resting order closed it. "
+                "Settling the book at the exchange's own fill now, instead of on this "
+                "process's next exit decision.", pos.symbol,
+            )
+            await self._close(pos, price, "venue-closed")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Exchange-side close check failed for %s: %s", tar_id, exc)
+        finally:
+            self._venue_checking.discard(tar_id)
+
+    def _venue_exit_label(self, pos: "_Tracked", fill: float) -> str:
+        """Which resting order made the exchange flat, judged by where it filled.
+
+        The fill is compared with the two levels that were resting: whichever is
+        nearer names the leg. The stop leg keeps its honest sub-label
+        (`breakeven-stop` / `trailing-stop` / `stop-loss`). With no resting order
+        at all the exchange closed it for some other reason (a liquidation, a
+        manual close in the exchange's app) and the label says only that.
+        """
+        if not (pos.stop_order_id or pos.tp_order_id):
+            return "venue-closed"
+        stop = pos.stop_loss if pos.stop_order_id else None
+        target = None
+        if pos.tp_order_id and pos.take_profit is not None:
+            try:
+                target = self._effective_target(pos)
+            except Exception:  # noqa: BLE001
+                target = pos.take_profit
+        if target is not None and (stop is None or abs(fill - target) < abs(fill - stop)):
+            return "take-profit"
+        if stop is not None:
+            return self._stop_exit_label(pos)
+        return "venue-closed"
+
+    def _reached_one_r(self, pos: "_Tracked") -> bool:
+        """Has the best price seen been at least +1R (of the INITIAL risk)?"""
+        if pos.peak_price is None:
+            return False
+        progress = self._r_from_initial_risk(pos, pos.peak_price)
+        return progress is not None and progress >= 1.0
+
+    def _apply_winner_trail(self, pos: "_Tracked", price: float) -> None:
+        """LET_WINNERS_RUN: from +1R, break-even, then WINNER_TRAIL_R behind the peak.
+
+        Through `tighten_stop`, like the other trail, so it can never widen a stop
+        and the exchange's resting stop is replaced with it. Never raises.
+        """
+        if not LET_WINNERS_RUN():
+            return
+        try:
+            if pos.entry_price is None or not pos.initial_risk or pos.initial_risk <= 0:
+                return
+            if not self._reached_one_r(pos):
+                return
+            distance = WINNER_TRAIL_R() * pos.initial_risk
+            if pos.side == "buy":
+                candidate = max(pos.peak_price - distance, pos.entry_price)
+                if pos.stop_loss is not None and candidate <= pos.stop_loss:
+                    return
+            else:
+                candidate = min(pos.peak_price + distance, pos.entry_price)
+                if pos.stop_loss is not None and candidate >= pos.stop_loss:
+                    return
+            applied, why = self.tighten_stop(pos.tar_id, candidate)
+            if applied:
+                pos.trail_armed = True
+                logger.info("Winner trail on %s %s: stop now %.8g (peak %.8g).",
+                            pos.side, pos.symbol, candidate, pos.peak_price)
+            else:
+                logger.debug("Winner trail on %s not applied: %s", pos.symbol, why)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Winner trail failed for %s: %s", getattr(pos, "symbol", "?"), exc)
+
+    def _apply_profit_lock(self, pos: "_Tracked", price: float) -> None:
+        """Keep KEEP% of the best open profit once START% of the way to target.
+
+        The operator's switch (Settings -> Exit rules; `algorithms.profit_lock`
+        holds the rule, the measurement and the defaults). Through `tighten_stop`
+        like every other stop move, so it can never loosen a stop and the
+        exchange's resting stop is replaced with it. Never raises.
+        """
+        try:
+            from backend.algorithms.profit_lock import locked_stop, settings
+
+            cfg = settings()
+            if not cfg.enabled:
+                return
+            level = locked_stop(pos.side, pos.entry_price, pos.take_profit,
+                                pos.peak_price, cfg.start_pct, cfg.keep_pct)
+            if level is None:
+                return
+            if pos.stop_loss is not None:
+                tighter = level > pos.stop_loss if pos.side == "buy" else level < pos.stop_loss
+                if not tighter:
+                    return
+            applied, why = self.tighten_stop(pos.tar_id, level)
+            if applied:
+                pos.profit_locked = True
+                logger.info(
+                    "Profit lock on %s %s: best %.8g, stop now %.8g (keeps %.0f%% of the "
+                    "best profit; started at %.0f%% of the way to target %.8g).",
+                    pos.side, pos.symbol, pos.peak_price, level, cfg.keep_pct,
+                    cfg.start_pct, pos.take_profit,
+                )
+            else:
+                logger.debug("Profit lock on %s not applied: %s", pos.symbol, why)
+        except Exception as exc:  # noqa: BLE001 - a stop move must never break the tick
+            logger.debug("Profit lock failed for %s: %s", getattr(pos, "symbol", "?"), exc)
 
     def _apply_trailing_stop(self, pos: "_Tracked", price: float) -> None:
         """Ratchet the stop to TRAILING_STOP_R() behind the best price seen. Never raises.
@@ -2843,6 +3172,30 @@ class PositionMonitorAgent(BaseAgent):
             # A SUCCESS CLEARS THE COUNTER, so a later unrelated failure gets a
             # fresh count rather than inheriting an old streak.
             pos.close_failures = 0
+
+            # THE EXCHANGE CLOSED IT, NOT THIS DECISION (2026-12-10). When the
+            # venue was already flat, `fill_price` is the fill of the resting
+            # order that closed it, and `reason` is only what this process was
+            # doing when it noticed. The month reviewed had an XRP short booked as
+            # "take-profit" at its break-even price and a SOL long booked as
+            # "max-holding-time" BELOW its own break-even stop — labels that
+            # mislead the learning loop and the reflection model. Name the leg
+            # that actually filled, and keep what this process was doing in the
+            # note.
+            if getattr(fill_price, "closed_by_venue", False):
+                try:
+                    venue_reason = self._venue_exit_label(pos, float(fill_price))
+                except Exception:  # noqa: BLE001 - a label must never block an exit
+                    venue_reason = reason
+                if venue_reason != reason:
+                    noticed = (
+                        f"closed AT THE EXCHANGE by its resting order ({venue_reason}); "
+                        f"this process noticed while handling '{reason}'"
+                    )
+                    pos.exit_evidence = "; ".join(
+                        x for x in (noticed, pos.exit_evidence) if x
+                    )[:1000]
+                    reason = venue_reason
 
             filled_qty = min(pos.qty, getattr(fill_price, "filled_qty", None) or pos.qty)
             if filled_qty < pos.qty - max(1e-10, pos.qty * 1e-10):

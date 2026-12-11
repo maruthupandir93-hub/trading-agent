@@ -64,7 +64,7 @@ async def test_market_feeds_start_concurrently_and_filter_benchmark(monkeypatch)
     all_started = asyncio.Event()
     async def fetch(symbol, tf, limit):
         started.add((symbol, tf))
-        if len(started) == 6: all_started.set()
+        if len(started) == 7: all_started.set()  # 3 TFs + daily, + 3 benchmark TFs
         await asyncio.wait_for(all_started.wait(), 1)
         return [dict(open=1, high=2, low=1, close=2, volume=1, closeTime=end)
                 for end in [899999, 1799999]]
@@ -73,7 +73,7 @@ async def test_market_feeds_start_concurrently_and_filter_benchmark(monkeypatch)
     monkeypatch.setattr(market, "_fetch_specialist_feeds", AsyncMock(return_value=([], [], [], [], {})))
     result = await market.validate_market_data({"symbol": "XRP/USDT", "started_at": 1200})
     snapshot = result["market_data"]
-    assert len(started) == 6
+    assert len(started) == 7
     assert all(len(v) == 1 for v in snapshot.candles.values())
     assert all(len(v) == 1 for v in snapshot.benchmark_candles.values())
 

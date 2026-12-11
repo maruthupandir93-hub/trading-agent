@@ -1058,15 +1058,35 @@ class Venue:
         # `takeProfitPrice` is ccxt's unified take-profit trigger, and it is
         # handled symmetrically to `stopLossPrice` on both venues — see the long
         # note in `place_stop_loss`. Both venues omit it from the outgoing request.
-        order_type = "market"
-        params["takeProfitPrice"] = price_str
-        if self.id == "bybit":
-            params["triggerBy"] = "MarkPrice"
+        #
+        # ON A TESTNET IT IS A REDUCE-ONLY LIMIT AT THE TARGET BY DEFAULT
+        # (`services/exit_orders`, 2026-12-10): a trigger-market TP fills at
+        # whatever the book offers when the mark price touches, and on the demo
+        # book that was up to 1R short of the target. A limit cannot fill worse
+        # than the target and pays the maker fee. `TAKE_PROFIT_ORDER_TYPE=market`
+        # restores the trigger order below on a testnet; mainnet uses it by default.
+        from backend.services.exit_orders import take_profit_order_type
+
+        limit_price = None
+        # A testnet venue (the Bybit mirror) is the demo case; a MAINNET venue
+        # keeps the trigger order unless TAKE_PROFIT_ORDER_TYPE_REAL=limit —
+        # `services/exit_orders` explains why real money is not switched.
+        if take_profit_order_type(real=not self.testnet) == "limit":
+            order_type = "limit"
+            limit_price = price_str
+            params["timeInForce"] = "GTC"
         else:
-            params["workingType"] = "MARK_PRICE"
+            order_type = "market"
+            params["takeProfitPrice"] = price_str
+            if self.id == "bybit":
+                params["triggerBy"] = "MarkPrice"
+            else:
+                params["workingType"] = "MARK_PRICE"
 
         try:
-            order = await self.private.create_order(resolved, order_type, side, check.qty, None, params)
+            order = await self.private.create_order(
+                resolved, order_type, side, check.qty, limit_price, params,
+            )
         except Exception as exc:
             logger.error(
                 "%s: take-profit order REJECTED for %s at %s (%s). The position still has its "

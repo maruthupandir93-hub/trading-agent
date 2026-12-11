@@ -114,7 +114,9 @@ os.environ["UNTRADEABLE_SYMBOLS"] = "BTC/USDT"
 # present.
 os.environ["GRAPH_EXECUTION_ENABLED"] = "true"
 for _name in ("DISABLED_ENTRY_STRATEGIES", "GRAPH_BREAKEVEN_AT_R",
-              "REQUIRE_EMA_TREND_ALIGNMENT", "RUN_UNTIL_TARGET"):
+              "REQUIRE_EMA_TREND_ALIGNMENT", "RUN_UNTIL_TARGET",
+              "REQUIRE_DAILY_TREND_FOR_LONGS", "LET_WINNERS_RUN",
+              "TAKE_PROFIT_ORDER_TYPE", "TAKE_PROFIT_LIMIT_GRACE_S"):
     os.environ.pop(_name, None)
 
 from backend.agents.execution_agent import (  # noqa: E402
